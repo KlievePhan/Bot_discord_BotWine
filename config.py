@@ -105,6 +105,16 @@ def resolve_ffmpeg_path() -> str:
         if winget_link.exists():
             return str(winget_link)
 
+    # 4. Dự phòng cho Linux Container / Pterodactyl không cài sẵn FFmpeg hệ thống
+    try:
+        import imageio_ffmpeg  # type: ignore[import-not-found]
+
+        bundled_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled_ffmpeg and Path(bundled_ffmpeg).is_file():
+            return str(bundled_ffmpeg)
+    except Exception:
+        pass
+
     # Trả về mặc định để báo lỗi rõ ràng khi phát
     return "ffmpeg"
 

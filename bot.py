@@ -3,10 +3,43 @@ from __future__ import annotations
 import asyncio
 import logging
 from logging.handlers import RotatingFileHandler
+import os
 from pathlib import Path
 import shutil
+import site
 import subprocess
 import sys
+
+
+def _bootstrap_local_prefix() -> None:
+    """Hỗ trợ Pterodactyl / Container dùng 'pip install --prefix .local'."""
+    root = Path(__file__).resolve().parent
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+
+    local_dir = root / ".local"
+    if not local_dir.is_dir():
+        return
+
+    for bin_candidate in (local_dir / "bin", local_dir / "local" / "bin", local_dir / "Scripts"):
+        if bin_candidate.is_dir():
+            cur_path = os.environ.get("PATH", "")
+            if str(bin_candidate) not in cur_path.split(os.pathsep):
+                os.environ["PATH"] = f"{bin_candidate}{os.pathsep}{cur_path}" if cur_path else str(bin_candidate)
+
+    py_ver = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = [
+        local_dir / "lib" / py_ver / "site-packages",
+        local_dir / "local" / "lib" / py_ver / "site-packages",
+        local_dir / "lib" / "python3" / "dist-packages",
+        local_dir / "Lib" / "site-packages",
+    ]
+    for sp in candidates:
+        if sp.is_dir():
+            site.addsitedir(str(sp))
+
+
+_bootstrap_local_prefix()
 
 import discord
 from discord.ext import commands

@@ -92,46 +92,104 @@ class CheckedAudioSource(discord.PCMVolumeTransformer):
         return super().read()
 
 
+class CheckedOpusSource(discord.FFmpegOpusAudio):
+    """Opus stream trực tiếp từ FFmpeg (dự phòng cho Linux Container thiếu libopus hệ thống)."""
+
+    def prime(self) -> None:
+        self._first_frame = super().read()
+        if not self._first_frame:
+            self.cleanup()
+            raise RuntimeError(
+                "FFmpeg không đọc được âm thanh từ nguồn. "
+                "Xem logs/ffmpeg.log để biết lỗi HTTP/giải mã cụ thể."
+            )
+
+    def read(self) -> bytes:
+        first = getattr(self, "_first_frame", None)
+        if first is not None:
+            self._first_frame = None
+            return first
+        return super().read()
+
+
+def ensure_opus_loaded() -> bool:
+    """Đảm bảo thư viện libopus được nạp nếu có sẵn trên hệ điều hành."""
+    if discord.opus.is_loaded():
+        return True
+    try:
+        discord.opus._load_default()
+    except Exception:
+        pass
+    if discord.opus.is_loaded():
+        return True
+    for candidate in (
+        "libopus.so.0",
+        "libopus.so",
+        "/usr/lib/x86_64-linux-gnu/libopus.so.0",
+        "/usr/lib/aarch64-linux-gnu/libopus.so.0",
+        "/usr/lib/libopus.so.0",
+    ):
+        try:
+            discord.opus.load_opus(candidate)
+            if discord.opus.is_loaded():
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def build_ffmpeg_source(
     track: Track,
     *,
     volume: float,
     audio_filter_key: str,
     seek_seconds: float = 0.0,
-) -> CheckedAudioSource:
+) -> CheckedAudioSource | CheckedOpusSource:
     """Tạo luồng âm thanh FFmpeg kèm tự động kết nối lại, seek thời gian và bộ lọc âm thanh."""
     if not track.stream_url:
         raise ValueError("Track chưa có stream_url hợp lệ.")
 
+    use_pcm = ensure_opus_loaded()
+    is_http = track.stream_url.lower().startswith(("http://", "https://"))
+
     before_parts: list[str] = [
         "-hide_banner", "-loglevel", "warning",
-        "-reconnect", "1",
-        "-reconnect_streamed", "1",
-        "-reconnect_delay_max", "5",
         "-nostdin",
-        "-rw_timeout", "15000000",
     ]
 
-    user_agent = track.http_headers.get("User-Agent")
-    if user_agent:
-        before_parts.extend(["-user_agent", user_agent])
+    if is_http:
+        before_parts.extend([
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "15000000",
+        ])
 
-    headers = "".join(
-        f"{key}: {value}\r\n"
-        for key, value in track.http_headers.items()
-        if key.lower() != "user-agent"
-        and not any(c in str(key) + str(value) for c in "\r\n")
-    )
-    if headers:
-        before_parts.extend(["-headers", headers])
+        user_agent = track.http_headers.get("User-Agent")
+        if user_agent:
+            before_parts.extend(["-user_agent", user_agent])
+
+        headers = "".join(
+            f"{key}: {value}\r\n"
+            for key, value in track.http_headers.items()
+            if key.lower() != "user-agent"
+            and not any(c in str(key) + str(value) for c in "\r\n")
+        )
+        if headers:
+            before_parts.extend(["-headers", headers])
 
     if seek_seconds > 1.0 and not track.is_live:
         before_parts.extend(["-ss", f"{seek_seconds:.2f}"])
 
     option_parts: list[str] = ["-vn"]
+    af_parts: list[str] = []
+    if not use_pcm and abs(volume - 1.0) > 0.005:
+        af_parts.append(f"volume={volume:.2f}")
     preset = AUDIO_FILTERS.get(audio_filter_key)
     if preset and preset.ffmpeg_af:
-        option_parts.extend(["-af", preset.ffmpeg_af])
+        af_parts.append(preset.ffmpeg_af)
+    if af_parts:
+        option_parts.extend(["-af", ",".join(af_parts)])
 
     before_options = " ".join(shlex.quote(part) for part in before_parts)
     options = " ".join(shlex.quote(part) for part in option_parts)
@@ -143,17 +201,29 @@ def build_ffmpeg_source(
     error_log = log_dir / "ffmpeg.log"
     with error_log.open("ab", buffering=0) as stderr_file:
         stderr_file.write(
-            f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} filter={audio_filter_key} ---\n".encode()
+            f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} filter={audio_filter_key} pcm={use_pcm} ---\n".encode()
         )
-        pcm_audio = discord.FFmpegPCMAudio(
+        if use_pcm:
+            pcm_audio = discord.FFmpegPCMAudio(
+                track.stream_url,
+                executable=FFMPEG_EXECUTABLE,
+                before_options=before_options,
+                options=options,
+                stderr=stderr_file,
+            )
+            log.info("FFmpeg diagnostics: %s", error_log)
+            return CheckedAudioSource(pcm_audio, volume=volume)
+
+        opus_audio = CheckedOpusSource(
             track.stream_url,
             executable=FFMPEG_EXECUTABLE,
+            codec=None,
             before_options=before_options,
             options=options,
             stderr=stderr_file,
         )
-    log.info("FFmpeg diagnostics: %s", error_log)
-    return CheckedAudioSource(pcm_audio, volume=volume)
+    log.info("FFmpeg diagnostics (direct libopus mode): %s", error_log)
+    return opus_audio
 
 
 class GuildMusicState:
@@ -1098,6 +1168,9 @@ class MusicCog(commands.Cog, name="Music"):
         state.volume = percent / 100.0
         if isinstance(vc.source, discord.PCMVolumeTransformer):
             vc.source.volume = state.volume
+        elif vc.is_playing() or vc.is_paused():
+            await ctx.defer()
+            await self.hot_swap_filter(ctx.guild, state.audio_filter)
 
         icon = "🔊" if percent >= 70 else ("🔉" if percent >= 25 else "🔈")
         await ctx.send(f"{icon} Đã đặt âm lượng ở mức **{percent}%**.")

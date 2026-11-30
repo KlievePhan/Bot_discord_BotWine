@@ -30,6 +30,15 @@ _URL_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 _HAS_NODE_RUNTIME = shutil.which("node") is not None
 
 
+def _detect_js_runtimes() -> dict[str, dict[str, Any]] | None:
+    """Tự động phát hiện Deno hoặc Node.js trên máy / container cho yt-dlp EJS."""
+    if shutil.which("deno"):
+        return {"deno": {}}
+    if shutil.which("node"):
+        return {"node": {}}
+    return None
+
+
 def format_duration(seconds: int | float | None, is_live: bool = False) -> str:
     """Định dạng thời lượng giây sang chuỗi MM:SS hoặc HH:MM:SS."""
     if is_live:
@@ -106,9 +115,10 @@ def _build_ydl_options(
     if playlistend is not None:
         opts["playlistend"] = playlistend
 
-    # Tận dụng Node.js trên máy để giải mã chữ ký YouTube (EJS) ổn định nhất
-    if _HAS_NODE_RUNTIME:
-        opts["js_runtimes"] = {"node": {}}
+    # Tận dụng Deno/Node.js (nếu có trên máy hoặc container) để giải mã chữ ký YouTube (EJS)
+    js_runtimes = _detect_js_runtimes()
+    if js_runtimes:
+        opts["js_runtimes"] = js_runtimes
 
     provider_home = BASE_DIR / ".local" / "bgutil-ytdlp-pot-provider" / "server"
     if _HAS_NODE_RUNTIME and (provider_home / "build" / "generate_once.js").is_file():
