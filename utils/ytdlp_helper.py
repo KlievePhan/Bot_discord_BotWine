@@ -3,13 +3,18 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import platform
 import re
 import shutil
+import stat
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from urllib.request import Request, urlopen
 
 import discord
 import yt_dlp
@@ -31,13 +36,77 @@ _HAS_NODE_RUNTIME = shutil.which("node") is not None
 _PREFER_AUTH_COOKIES = os.getenv("FORCE_COOKIES", "").strip().lower() in ("1", "true", "yes")
 
 
+def _local_qjs_path() -> Path:
+    return BASE_DIR / ".local" / "bin" / ("qjs.exe" if os.name == "nt" else "qjs")
+
+
 def _detect_js_runtimes() -> dict[str, dict[str, Any]] | None:
-    """Tự động phát hiện Deno hoặc Node.js trên máy / container cho yt-dlp EJS."""
+    """Tự động phát hiện Deno, Node.js hoặc QuickJS-ng trên máy / container cho yt-dlp EJS."""
     if shutil.which("deno"):
         return {"deno": {}}
     if shutil.which("node"):
         return {"node": {}}
+    qjs_sys = shutil.which("qjs")
+    if qjs_sys:
+        return {"quickjs": {"path": qjs_sys}}
+    qjs_local = _local_qjs_path()
+    if qjs_local.is_file():
+        return {"quickjs": {"path": str(qjs_local)}}
     return None
+
+
+def describe_js_runtime() -> str:
+    """Mô tả ngắn JS Runtime đang hoạt động để hiển thị ở log khởi động."""
+    rt = _detect_js_runtimes()
+    if not rt:
+        return "Không tìm thấy"
+    name = next(iter(rt))
+    info = rt[name]
+    path = info.get("path")
+    return f"{name} ({path})" if path else name
+
+
+def ensure_js_runtime() -> str | None:
+    """
+    Đảm bảo luôn có JS Runtime cho yt-dlp-ejs giải mã chữ ký YouTube.
+    Trên Linux Container (Pterodactyl) thiếu Node.js/Deno, tự tải QuickJS-ng (~2.5 MB)
+    thẳng vào .local/bin/qjs (không dùng /tmp, không cần quyền root).
+    """
+    if _detect_js_runtimes():
+        return describe_js_runtime()
+
+    if not sys.platform.startswith("linux"):
+        return None
+
+    arch = platform.machine().lower()
+    if arch in ("x86_64", "amd64"):
+        asset = "qjs-linux-x86_64"
+    elif arch in ("aarch64", "arm64"):
+        asset = "qjs-linux-aarch64"
+    elif arch in ("armv7l", "armv7"):
+        asset = "qjs-linux-armv7"
+    else:
+        log.warning("Kiến trúc CPU '%s' chưa có sẵn bản QuickJS-ng tự tải.", arch)
+        return None
+
+    target = _local_qjs_path()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = target.with_suffix(".tmp")
+    url = f"https://github.com/quickjs-ng/quickjs/releases/latest/download/{asset}"
+
+    try:
+        log.info("Không thấy Node.js/Deno -> đang tải QuickJS-ng (%s ~2.5MB) cho yt-dlp...", asset)
+        req = Request(url, headers={"User-Agent": "BotWine/1.0"})
+        with urlopen(req, timeout=30) as resp, tmp_file.open("wb") as out:
+            shutil.copyfileobj(resp, out)
+        os.chmod(tmp_file, os.stat(tmp_file).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        os.replace(tmp_file, target)
+        log.info("⚡ Đã cài đặt sẵn QuickJS-ng tại %s", target)
+        return describe_js_runtime()
+    except Exception as exc:
+        log.warning("Không thể tự tải QuickJS-ng (%s): %s", url, exc)
+        tmp_file.unlink(missing_ok=True)
+        return None
 
 
 def format_duration(seconds: int | float | None, is_live: bool = False) -> str:

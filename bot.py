@@ -44,6 +44,7 @@ _bootstrap_local_prefix()
 import discord
 from discord.ext import commands
 from utils.po_provider import POTokenServer
+from utils.ytdlp_helper import describe_js_runtime, ensure_js_runtime
 
 from config import (
     AUDIO_FILTERS,
@@ -110,6 +111,7 @@ class WineMusicBot(commands.Bot):
         )
 
     async def setup_hook(self) -> None:
+        await asyncio.to_thread(ensure_js_runtime)
         await asyncio.to_thread(self.po_provider.start)
         await self.load_extension("cogs.music")
         log.info("Đã nạp module âm nhạc (cogs.music).")
@@ -139,7 +141,7 @@ class WineMusicBot(commands.Bot):
         log.info("🎶 BOT ĐÃ SẴN SÀNG: %s (ID: %s)", self.user, self.user.id)
         log.info("📡 Đang tham gia: %d Server", len(self.guilds))
         log.info("🎞️ FFmpeg: %s", FFMPEG_EXECUTABLE)
-        log.info("🟢 Node.js EJS Runtime: %s", "Đã bật" if shutil.which("node") else "Không tìm thấy")
+        log.info("🟢 JS EJS Runtime: %s", describe_js_runtime())
         log.info("🍪 YouTube Cookies: %s", cookies if cookies else "Chưa đặt file cookies.txt (tùy chọn)")
         log.info("==========================================================")
 
