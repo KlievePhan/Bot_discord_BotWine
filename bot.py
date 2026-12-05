@@ -52,6 +52,7 @@ from config import (
     DISCORD_TOKEN,
     FFMPEG_EXECUTABLE,
     get_cookies_path,
+    get_spotify_cookies_path,
 )
 
 # Cấu hình Logging rõ ràng ra màn hình Console (UTF-8)
@@ -137,12 +138,14 @@ class WineMusicBot(commands.Bot):
         await self.change_presence(status=discord.Status.online, activity=activity)
 
         cookies = get_cookies_path()
+        spotify_cookies = get_spotify_cookies_path()
         log.info("==========================================================")
         log.info("🎶 BOT ĐÃ SẴN SÀNG: %s (ID: %s)", self.user, self.user.id)
         log.info("📡 Đang tham gia: %d Server", len(self.guilds))
         log.info("🎞️ FFmpeg: %s", FFMPEG_EXECUTABLE)
         log.info("🟢 JS EJS Runtime: %s", describe_js_runtime())
         log.info("🍪 YouTube Cookies: %s", cookies if cookies else "Chưa đặt file cookies.txt (tùy chọn)")
+        log.info("🎧 Spotify Cookies: %s", spotify_cookies if spotify_cookies else "Chưa đặt file spotify_cookies.txt (tùy chọn)")
         log.info("==========================================================")
 
     async def on_command_error(

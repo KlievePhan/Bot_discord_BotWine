@@ -478,8 +478,45 @@ def _sync_extract_tracks(query: str, requester: discord.abc.User, max_playlist_i
 def _sync_populate_stream(track: Track) -> Track:
     opts = _build_ydl_options(noplaylist=True, extract_flat=False)
     target_query = track.search_query or track.webpage_url
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = _extract_info(ydl, target_query)
+    info: dict[str, Any] | None = None
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = _extract_info(ydl, target_query)
+    except yt_dlp.utils.DownloadError as first_exc:
+        # Nếu là bài từ Spotify (ytsearch1:...) mà video kết quả #1 trên YouTube bị 18+/lỗi,
+        # tự động thử các kết quả #2..#5 (ví dụ bản Official Audio không bị giới hạn tuổi).
+        if not track.search_query or not track.search_query.startswith("ytsearch1:"):
+            raise
+        raw_term = track.search_query[len("ytsearch1:"):].strip()
+        log.info(
+            "Kết quả YouTube #1 bị lỗi cho '%s', tự động thử các kết quả thay thế...",
+            track.title,
+        )
+        flat_opts = _build_ydl_options(noplaylist=True, extract_flat=True)
+        with yt_dlp.YoutubeDL(flat_opts) as flat_ydl:
+            search_res = _extract_info(flat_ydl, f"ytsearch5:{raw_term}")
+
+        entries = [e for e in ((search_res or {}).get("entries") or []) if e]
+        last_exc: Exception = first_exc
+        # Bỏ qua kết quả đầu (đã thử ở trên), thử lần lượt từ #2 đến #5
+        for candidate in entries[1:]:
+            vid_id = candidate.get("id")
+            cand_url = candidate.get("url") or (f"https://www.youtube.com/watch?v={vid_id}" if vid_id else None)
+            if not cand_url:
+                continue
+            if not _URL_REGEX.match(str(cand_url)) and vid_id:
+                cand_url = f"https://www.youtube.com/watch?v={vid_id}"
+            try:
+                with yt_dlp.YoutubeDL(opts) as alt_ydl:
+                    info = _extract_info(alt_ydl, str(cand_url))
+                if info and info.get("url"):
+                    break
+            except yt_dlp.utils.DownloadError as alt_exc:
+                last_exc = alt_exc
+                continue
+        if not info or not info.get("url"):
+            raise last_exc
 
     if info and "entries" in info:
         entries = [e for e in (info.get("entries") or []) if e]

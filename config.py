@@ -119,12 +119,8 @@ def resolve_ffmpeg_path() -> str:
     return "ffmpeg"
 
 
-def get_cookies_path() -> str | None:
-    """
-    Trả về đường dẫn file cookies.txt nếu file tồn tại và có nội dung hợp lệ.
-    Tự động nhận diện ngay cả khi thêm file trong lúc bot đang chạy.
-    """
-    raw_path = os.getenv("COOKIES_FILE", "cookies.txt").strip()
+def _resolve_cookie_file(env_var: str, default_name: str) -> str | None:
+    raw_path = os.getenv(env_var, default_name).strip()
     if not raw_path:
         return None
 
@@ -144,6 +140,22 @@ def get_cookies_path() -> str | None:
         return None
 
     return None
+
+
+def get_cookies_path() -> str | None:
+    """
+    Trả về đường dẫn file cookies.txt (YouTube) nếu file tồn tại và có nội dung hợp lệ.
+    Tự động nhận diện ngay cả khi thêm file trong lúc bot đang chạy.
+    """
+    return _resolve_cookie_file("COOKIES_FILE", "cookies.txt")
+
+
+def get_spotify_cookies_path() -> str | None:
+    """
+    Trả về đường dẫn file spotify_cookies.txt nếu file tồn tại và có nội dung hợp lệ.
+    Tự động nhận diện ngay cả khi thêm file trong lúc bot đang chạy.
+    """
+    return _resolve_cookie_file("SPOTIFY_COOKIES_FILE", "spotify_cookies.txt")
 
 
 DISCORD_TOKEN: str = os.getenv("DISCORD_TOKEN", "").strip()

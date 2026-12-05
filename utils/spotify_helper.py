@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import http.cookiejar
 import json
+import logging
 import re
 from typing import Any
 
 import requests
+
+from config import get_spotify_cookies_path
+
+log = logging.getLogger("music_bot.spotify")
 
 _SPOTIFY_URL_HINT = re.compile(
     r"^(?:https?://(?:open\.spotify\.com|spotify\.link|spoti\.fi)/|spotify:(?:track|playlist|album):)",
@@ -43,7 +49,25 @@ def _clean_text(text: str | None) -> str:
     return re.sub(r"\s+", " ", text.replace("\xa0", " ")).strip()
 
 
-def _parse_spotify_target(raw_url: str) -> tuple[str, str] | None:
+def _build_session() -> requests.Session:
+    """Tạo requests Session kèm nạp tự động spotify_cookies.txt (định dạng Netscape) nếu có."""
+    session = requests.Session()
+    session.headers.update(_HTTP_HEADERS)
+
+    cookies_path = get_spotify_cookies_path()
+    if cookies_path:
+        jar = http.cookiejar.MozillaCookieJar()
+        try:
+            jar.load(cookies_path, ignore_discard=True, ignore_expires=True)
+            session.cookies.update(jar)
+            log.debug("Đã nạp Spotify cookies từ %s (%d mục)", cookies_path, len(jar))
+        except Exception as exc:
+            log.warning("Không thể đọc spotify_cookies.txt (%s): %s", cookies_path, exc)
+
+    return session
+
+
+def _parse_spotify_target(raw_url: str, session: requests.Session | None = None) -> tuple[str, str] | None:
     cleaned = raw_url.strip()
 
     uri_match = _SPOTIFY_URI_RE.match(cleaned)
@@ -56,8 +80,9 @@ def _parse_spotify_target(raw_url: str) -> tuple[str, str] | None:
 
     # Xử lý link rút gọn (spotify.link / spoti.fi) bằng cách theo dõi chuyển hướng
     if "spotify.link" in cleaned.lower() or "spoti.fi" in cleaned.lower():
+        client = session or _build_session()
         try:
-            resp = requests.get(cleaned, headers=_HTTP_HEADERS, allow_redirects=True, timeout=12)
+            resp = client.get(cleaned, allow_redirects=True, timeout=12)
             resolved_match = _SPOTIFY_CANONICAL_RE.search(resp.url)
             if resolved_match:
                 return resolved_match.group(1).lower(), resolved_match.group(2)
@@ -86,10 +111,10 @@ def _pick_thumbnail(entity: dict[str, Any]) -> str | None:
     return str(candidates[0]["url"])
 
 
-def _extract_embed_entity(kind: str, spotify_id: str) -> dict[str, Any]:
+def _extract_embed_entity(kind: str, spotify_id: str, session: requests.Session) -> dict[str, Any]:
     embed_url = f"https://open.spotify.com/embed/{kind}/{spotify_id}"
     try:
-        resp = requests.get(embed_url, headers=_HTTP_HEADERS, timeout=15)
+        resp = session.get(embed_url, timeout=15)
     except requests.RequestException as exc:
         raise ValueError(f"Không thể kết nối tới Spotify: {exc}") from exc
 
@@ -120,14 +145,15 @@ def extract_spotify_items(url: str, max_items: int = 100) -> list[dict[str, Any]
     Trích xuất metadata bài hát / playlist / album từ Spotify Embed (không cần API key).
     Mỗi phần tử trả về kèm `search_query` để yt-dlp tự tìm đúng luồng âm thanh trên YouTube khi phát.
     """
-    parsed = _parse_spotify_target(url)
+    session = _build_session()
+    parsed = _parse_spotify_target(url, session=session)
     if not parsed:
         raise ValueError(
             "Link Spotify không được hỗ trợ. Bot hỗ trợ link **bài hát (track)**, **playlist** và **album**."
         )
 
     kind, spotify_id = parsed
-    entity = _extract_embed_entity(kind, spotify_id)
+    entity = _extract_embed_entity(kind, spotify_id, session=session)
     cover_thumb = _pick_thumbnail(entity)
 
     if kind == "track":
