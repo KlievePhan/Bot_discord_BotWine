@@ -20,6 +20,7 @@ import discord
 import yt_dlp
 
 from config import BASE_DIR, get_cookies_path
+from utils.spotify_helper import extract_spotify_items, is_spotify_url
 
 log = logging.getLogger("music_bot.extractor")
 
@@ -136,6 +137,7 @@ class Track:
     stream_url: str | None = None
     http_headers: dict[str, str] = field(default_factory=dict)
     fetched_at: float = 0.0
+    search_query: str | None = None
 
     @property
     def duration_str(self) -> str:
@@ -403,6 +405,25 @@ def _entry_to_track(entry: dict[str, Any], requester: discord.abc.User, is_flat:
 
 def _sync_extract_tracks(query: str, requester: discord.abc.User, max_playlist_items: int) -> list[Track]:
     cleaned = query.strip()
+
+    # Hỗ trợ trực tiếp link bài hát / playlist / album Spotify (phát luồng âm thanh qua YouTube)
+    if is_spotify_url(cleaned):
+        spotify_items = extract_spotify_items(cleaned, max_items=max_playlist_items)
+        return [
+            Track(
+                title=item["display_title"],
+                webpage_url=item["webpage_url"],
+                requester_id=requester.id,
+                requester_name=requester.display_name,
+                duration=item.get("duration"),
+                is_live=False,
+                thumbnail=item.get("thumbnail"),
+                uploader=item.get("uploader", "Spotify"),
+                search_query=item["search_query"],
+            )
+            for item in spotify_items
+        ]
+
     is_url = bool(_URL_REGEX.match(cleaned))
 
     if not is_url:
@@ -456,8 +477,9 @@ def _sync_extract_tracks(query: str, requester: discord.abc.User, max_playlist_i
 
 def _sync_populate_stream(track: Track) -> Track:
     opts = _build_ydl_options(noplaylist=True, extract_flat=False)
+    target_query = track.search_query or track.webpage_url
     with yt_dlp.YoutubeDL(opts) as ydl:
-        info = _extract_info(ydl, track.webpage_url)
+        info = _extract_info(ydl, target_query)
 
     if info and "entries" in info:
         entries = [e for e in (info.get("entries") or []) if e]
@@ -470,17 +492,21 @@ def _sync_populate_stream(track: Track) -> Track:
     track.http_headers = dict(info.get("http_headers") or {})
     track.fetched_at = time.monotonic()
 
-    if info.get("title"):
-        track.title = info["title"]
+    # Với bài hát đến từ Spotify (có search_query), giữ nguyên tên bài & kênh Spotify gốc
+    if not track.search_query:
+        if info.get("title"):
+            track.title = info["title"]
+        uploader = info.get("uploader") or info.get("channel")
+        if uploader:
+            track.uploader = str(uploader)
+
     if info.get("duration") and not track.duration:
         track.duration = int(info["duration"])
     track.is_live = bool(info.get("is_live")) or info.get("live_status") == "is_live"
-    thumb = _pick_thumbnail(info)
-    if thumb:
-        track.thumbnail = thumb
-    uploader = info.get("uploader") or info.get("channel")
-    if uploader:
-        track.uploader = str(uploader)
+    if not track.thumbnail:
+        thumb = _pick_thumbnail(info)
+        if thumb:
+            track.thumbnail = thumb
 
     return track
 
@@ -547,7 +573,7 @@ async def ensure_stream_url(track: Track) -> Track:
 async def search_autocomplete(query: str, limit: int = 5) -> list[dict[str, Any]]:
     """Tìm nhanh top 5 gợi ý bài hát cho Slash Command Autocomplete."""
     cleaned = query.strip()
-    if len(cleaned) < 2 or _URL_REGEX.match(cleaned):
+    if len(cleaned) < 2 or _URL_REGEX.match(cleaned) or is_spotify_url(cleaned):
         return []
 
     cache_key = cleaned.lower()
@@ -577,6 +603,9 @@ async def search_autocomplete(query: str, limit: int = 5) -> list[dict[str, Any]
 
 def translate_ytdlp_error(exc: Exception) -> str:
     """Chuyển thông báo lỗi kỹ thuật của yt-dlp sang tiếng Việt dễ hiểu."""
+    if isinstance(exc, ValueError):
+        return str(exc)
+
     msg = str(exc)
     lower = msg.lower()
 

@@ -963,9 +963,9 @@ class MusicCog(commands.Cog, name="Music"):
     @commands.hybrid_command(
         name="play",
         aliases=["p"],
-        description="Phát nhạc từ link YouTube, Playlist hoặc từ khóa tìm kiếm",
+        description="Phát nhạc từ link YouTube, Spotify (bài hát/playlist/album) hoặc tìm trên YouTube",
     )
-    @app_commands.describe(query="Nhập tên bài hát, ca sĩ hoặc dán link YouTube / Playlist")
+    @app_commands.describe(query="Nhập từ khóa tìm YouTube hoặc dán link YouTube / Spotify")
     async def play(self, ctx: commands.Context[commands.Bot], *, query: str) -> None:
         started_at = time.perf_counter()
         # Acknowledge before voice handshake and YouTube/token network calls.
