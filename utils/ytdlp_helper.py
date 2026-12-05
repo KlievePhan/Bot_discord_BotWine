@@ -131,15 +131,22 @@ def _build_ydl_options(
         }
 
     # Trên IP Datacenter (VPS/Pterodactyl) từng bị YouTube yêu cầu xác minh bot,
-    # ưu tiên nạp cookies.txt ngay từ đầu với client hỗ trợ đăng nhập.
+    # ưu tiên nạp cookies.txt ngay từ đầu và để yt-dlp tự chọn chuỗi client chuẩn hỗ trợ cookies.
     if _PREFER_AUTH_COOKIES:
         cookies_path = get_cookies_path()
         if cookies_path:
             opts["cookiefile"] = cookies_path
-            opts["extractor_args"] = {
-                **opts.get("extractor_args", {}),
-                "youtube": {"player_client": ["mweb", "web"]},
-            }
+            ext_args = dict(opts.get("extractor_args", {}))
+            yt_args = dict(ext_args.get("youtube", {}))
+            yt_args.pop("player_client", None)
+            if yt_args:
+                ext_args["youtube"] = yt_args
+            else:
+                ext_args.pop("youtube", None)
+            if ext_args:
+                opts["extractor_args"] = ext_args
+            else:
+                opts.pop("extractor_args", None)
 
     return opts
 
@@ -150,7 +157,7 @@ def _extract_info(ydl: yt_dlp.YoutubeDL, query: str) -> dict[str, Any] | None:
     try:
         return ydl.extract_info(query, download=False)
     except yt_dlp.utils.DownloadError as exc:
-        args = ydl.params.get("extractor_args", {})
+        args = dict(ydl.params.get("extractor_args", {}))
         clients = args.get("youtube", {}).get("player_client")
         already_authed = bool(ydl.params.get("cookiefile"))
         message = str(exc).lower()
@@ -173,7 +180,7 @@ def _extract_info(ydl: yt_dlp.YoutubeDL, query: str) -> dict[str, Any] | None:
         if auth_required and already_authed:
             # Đã gửi kèm cookies.txt nhưng YouTube vẫn từ chối (cookies đã hết hạn hoặc bị thu hồi)
             raise
-        if not auth_required and clients not in (["visionos"], ["mweb"]):
+        if not auth_required and clients not in (["visionos"], ["mweb"], None):
             raise
 
         cookies_path = get_cookies_path() if auth_required else None
@@ -182,22 +189,76 @@ def _extract_info(ydl: yt_dlp.YoutubeDL, query: str) -> dict[str, Any] | None:
         if bot_check and cookies_path:
             _PREFER_AUTH_COOKIES = True
 
-        fallback = dict(ydl.params)
-        fallback.pop("cookiefile", None)
+        # Chuẩn bị danh sách phương án dự phòng theo thứ tự ưu tiên ổn định nhất
+        # (đặc biệt cho container Linux không có Node.js/Deno)
+        fallback_attempts: list[tuple[str, dict[str, Any]]] = []
+
         if cookies_path:
-            fallback["cookiefile"] = cookies_path
-        fallback["extractor_args"] = {
-            **args,
-            "youtube": {"player_client": ["mweb", "web"]},
-        }
+            # 1. Dùng chuỗi client mặc định của yt-dlp kèm cookies.txt (tự chọn client không cần JS)
+            fb_default = dict(ydl.params)
+            fb_default["cookiefile"] = cookies_path
+            fb_default["format"] = "bestaudio/best"
+            ext_args = dict(args)
+            yt_args = dict(ext_args.get("youtube", {}))
+            yt_args.pop("player_client", None)
+            if yt_args:
+                ext_args["youtube"] = yt_args
+            else:
+                ext_args.pop("youtube", None)
+            if ext_args:
+                fb_default["extractor_args"] = ext_args
+            else:
+                fb_default.pop("extractor_args", None)
+            fallback_attempts.append(("default+cookies", fb_default))
+
+            # 2. Dự phòng web_safari/mweb (HLS m3u8 không cần PO Token) kèm cookies.txt
+            fb_safari = dict(fb_default)
+            fb_safari["extractor_args"] = {
+                **ext_args,
+                "youtube": {"player_client": ["web_safari", "mweb", "web"]},
+            }
+            fallback_attempts.append(("web_safari,mweb,web+cookies", fb_safari))
+
+            # 3. Dự phòng cuối nếu container thiếu Node.js/Deno khiến các client web bị ẩn format
+            if not age_required:
+                fb_avr = dict(fb_default)
+                fb_avr.pop("cookiefile", None)
+                fb_avr["extractor_args"] = {
+                    **ext_args,
+                    "youtube": {"player_client": ["android_vr"]},
+                }
+                fallback_attempts.append(("android_vr", fb_avr))
+        else:
+            fb_avr = dict(ydl.params)
+            fb_avr.pop("cookiefile", None)
+            fb_avr["format"] = "bestaudio/best"
+            fb_avr["extractor_args"] = {
+                **args,
+                "youtube": {"player_client": ["android_vr", "mweb"]},
+            }
+            fallback_attempts.append(("android_vr,mweb", fb_avr))
+
         reason = "bot_check" if bot_check else ("age" if age_required else "format")
-        log.info(
-            "YouTube fallback: client=mweb,web authenticated=%s reason=%s",
-            bool(cookies_path),
-            reason,
-        )
-        with yt_dlp.YoutubeDL(fallback) as alternate:
-            return alternate.extract_info(query, download=False)
+        last_err: Exception = exc
+        for label, fb_opts in fallback_attempts:
+            log.info(
+                "YouTube fallback: client=%s authenticated=%s reason=%s",
+                label,
+                bool(fb_opts.get("cookiefile")),
+                reason,
+            )
+            try:
+                with yt_dlp.YoutubeDL(fb_opts) as alternate:
+                    return alternate.extract_info(query, download=False)
+            except yt_dlp.utils.DownloadError as fb_exc:
+                last_err = fb_exc
+                fb_msg = str(fb_exc).lower()
+                # Nếu lỗi format không khả dụng, tiếp tục thử phương án tiếp theo
+                if "requested format" in fb_msg or "page needs to be reloaded" in fb_msg:
+                    continue
+                raise
+
+        raise last_err
 
 
 def _pick_thumbnail(entry: dict[str, Any]) -> str | None:
