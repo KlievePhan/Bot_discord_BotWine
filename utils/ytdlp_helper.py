@@ -475,8 +475,18 @@ def _sync_extract_tracks(query: str, requester: discord.abc.User, max_playlist_i
     return [single] if single else []
 
 
-def _sync_populate_stream(track: Track) -> Track:
+def _sync_populate_stream(track: Track, *, force_alternate_format: bool = False) -> Track:
     opts = _build_ydl_options(noplaylist=True, extract_flat=False)
+    if force_alternate_format:
+        # Khi FFmpeg gặp 403 trên định dạng webm/opus mặc định, thử định dạng m4a / HLS / mp4 dự phòng
+        opts["format"] = "bestaudio[ext=m4a]/bestaudio[protocol*=m3u8]/18/best"
+        ext_args = dict(opts.get("extractor_args", {}))
+        ext_args["youtube"] = {"player_client": ["web_safari", "mweb", "web"]}
+        opts["extractor_args"] = ext_args
+        cookies_path = get_cookies_path()
+        if cookies_path:
+            opts["cookiefile"] = cookies_path
+
     target_query = track.search_query or track.webpage_url
     info: dict[str, Any] | None = None
 
@@ -599,12 +609,15 @@ async def extract_tracks(
     )
 
 
-async def ensure_stream_url(track: Track) -> Track:
+async def ensure_stream_url(track: Track, *, force_alternate_format: bool = False) -> Track:
     """Đảm bảo Track luôn có Direct Audio Stream URL còn hạn trước khi đưa vào FFmpeg."""
-    if track.has_fresh_stream():
+    if not force_alternate_format and track.has_fresh_stream():
         return track
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_YTDLP_EXECUTOR, _sync_populate_stream, track)
+    return await loop.run_in_executor(
+        _YTDLP_EXECUTOR,
+        lambda: _sync_populate_stream(track, force_alternate_format=force_alternate_format),
+    )
 
 
 async def search_autocomplete(query: str, limit: int = 5) -> list[dict[str, Any]]:

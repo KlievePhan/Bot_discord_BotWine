@@ -72,6 +72,25 @@ def build_progress_bar(elapsed: float, duration: int | None, is_live: bool, leng
     return f"`{format_duration(clamped)}` {bar} `{format_duration(duration)}`"
 
 
+def _tail_ffmpeg_error(max_lines: int = 3) -> str:
+    """Đọc nhanh vài dòng lỗi cuối cùng trong logs/ffmpeg.log để in thẳng ra Console."""
+    error_log = Path(__file__).resolve().parent.parent / "logs" / "ffmpeg.log"
+    if not error_log.is_file():
+        return ""
+    try:
+        lines = [
+            ln.strip()
+            for ln in error_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            if ln.strip() and not ln.strip().startswith("---")
+        ]
+        if not lines:
+            return ""
+        tail = " | ".join(lines[-max_lines:])
+        return tail[:240]
+    except OSError:
+        return ""
+
+
 class CheckedAudioSource(discord.PCMVolumeTransformer):
     """Validate the first decoded frame without dropping it during playback."""
 
@@ -79,10 +98,9 @@ class CheckedAudioSource(discord.PCMVolumeTransformer):
         self._first_frame = super().read()
         if not self._first_frame:
             self.cleanup()
-            raise RuntimeError(
-                "FFmpeg không đọc được âm thanh từ nguồn. "
-                "Xem logs/ffmpeg.log để biết lỗi HTTP/giải mã cụ thể."
-            )
+            detail = _tail_ffmpeg_error()
+            suffix = f" Chi tiết: {detail}" if detail else " Xem logs/ffmpeg.log để biết lỗi cụ thể."
+            raise RuntimeError(f"FFmpeg không đọc được âm thanh từ nguồn.{suffix}")
 
     def read(self) -> bytes:
         first = getattr(self, "_first_frame", None)
@@ -99,10 +117,9 @@ class CheckedOpusSource(discord.FFmpegOpusAudio):
         self._first_frame = super().read()
         if not self._first_frame:
             self.cleanup()
-            raise RuntimeError(
-                "FFmpeg không đọc được âm thanh từ nguồn. "
-                "Xem logs/ffmpeg.log để biết lỗi HTTP/giải mã cụ thể."
-            )
+            detail = _tail_ffmpeg_error()
+            suffix = f" Chi tiết: {detail}" if detail else " Xem logs/ffmpeg.log để biết lỗi cụ thể."
+            raise RuntimeError(f"FFmpeg không đọc được âm thanh từ nguồn.{suffix}")
 
     def read(self) -> bytes:
         first = getattr(self, "_first_frame", None)
@@ -745,7 +762,24 @@ class MusicCog(commands.Cog, name="Music"):
                     audio_filter_key=state.audio_filter,
                     seek_seconds=0.0,
                 )
-                await asyncio.to_thread(source.prime)
+                try:
+                    await asyncio.to_thread(source.prime)
+                except RuntimeError as prime_exc:
+                    # Nếu FFmpeg gặp 403/timeout trên link stream vừa lấy, tự thử đổi sang định dạng dự phòng 1 lần
+                    log.info(
+                        "FFmpeg lỗi mở luồng cho '%s' (%s) -> thử lấy lại định dạng dự phòng...",
+                        next_track.title,
+                        prime_exc,
+                    )
+                    next_track.stream_url = None
+                    await ensure_stream_url(next_track, force_alternate_format=True)
+                    source = build_ffmpeg_source(
+                        next_track,
+                        volume=state.volume,
+                        audio_filter_key=state.audio_filter,
+                        seek_seconds=0.0,
+                    )
+                    await asyncio.to_thread(source.prime)
             except Exception as exc:
                 friendly_err = translate_ytdlp_error(exc)
                 log.warning("Bỏ qua bài lỗi '%s' ở guild %s: %s", next_track.title, guild.id, exc)
