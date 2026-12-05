@@ -28,6 +28,7 @@ _STREAM_URL_TTL_SECONDS = 600.0  # Lấy lại link stream nếu chờ quá 10 p
 
 _URL_REGEX = re.compile(r"^https?://", re.IGNORECASE)
 _HAS_NODE_RUNTIME = shutil.which("node") is not None
+_PREFER_AUTH_COOKIES = os.getenv("FORCE_COOKIES", "").strip().lower() in ("1", "true", "yes")
 
 
 def _detect_js_runtimes() -> dict[str, dict[str, Any]] | None:
@@ -129,35 +130,72 @@ def _build_ydl_options(
             "youtubepot-bgutilscript": {"server_home": [str(provider_home)]},
         }
 
+    # Trên IP Datacenter (VPS/Pterodactyl) từng bị YouTube yêu cầu xác minh bot,
+    # ưu tiên nạp cookies.txt ngay từ đầu với client hỗ trợ đăng nhập.
+    if _PREFER_AUTH_COOKIES:
+        cookies_path = get_cookies_path()
+        if cookies_path:
+            opts["cookiefile"] = cookies_path
+            opts["extractor_args"] = {
+                **opts.get("extractor_args", {}),
+                "youtube": {"player_client": ["mweb", "web"]},
+            }
+
     return opts
 
 
 def _extract_info(ydl: yt_dlp.YoutubeDL, query: str) -> dict[str, Any] | None:
-    """Keep public playback anonymous; authenticate only for age checks."""
+    """Keep public playback anonymous; authenticate with cookies.txt for age or bot checks."""
+    global _PREFER_AUTH_COOKIES
     try:
         return ydl.extract_info(query, download=False)
     except yt_dlp.utils.DownloadError as exc:
         args = ydl.params.get("extractor_args", {})
         clients = args.get("youtube", {}).get("player_client")
-        if clients not in (["visionos"], ["mweb"]):
-            raise
+        already_authed = bool(ydl.params.get("cookiefile"))
         message = str(exc).lower()
+
         age_required = any(text in message for text in (
-            "sign in to confirm your age", "age-restricted", "inappropriate for some users"
+            "sign in to confirm your age",
+            "age-restricted",
+            "inappropriate for some users",
         ))
-        if not age_required and "requested format" not in message:
+        bot_check = any(text in message for text in (
+            "not a bot",
+            "sign in to confirm",
+            "use --cookies",
+        ))
+        auth_required = age_required or bot_check
+        format_missing = "requested format" in message
+
+        if not auth_required and not format_missing:
             raise
-        cookies_path = get_cookies_path() if age_required else None
-        if age_required and not cookies_path:
+        if auth_required and already_authed:
+            # Đã gửi kèm cookies.txt nhưng YouTube vẫn từ chối (cookies đã hết hạn hoặc bị thu hồi)
             raise
+        if not auth_required and clients not in (["visionos"], ["mweb"]):
+            raise
+
+        cookies_path = get_cookies_path() if auth_required else None
+        if auth_required and not cookies_path:
+            raise
+        if bot_check and cookies_path:
+            _PREFER_AUTH_COOKIES = True
+
         fallback = dict(ydl.params)
         fallback.pop("cookiefile", None)
         if cookies_path:
             fallback["cookiefile"] = cookies_path
         fallback["extractor_args"] = {
-            **args, "youtube": {"player_client": ["mweb"]}
+            **args,
+            "youtube": {"player_client": ["mweb", "web"]},
         }
-        log.info("YouTube fallback: client=mweb authenticated=%s", bool(cookies_path))
+        reason = "bot_check" if bot_check else ("age" if age_required else "format")
+        log.info(
+            "YouTube fallback: client=mweb,web authenticated=%s reason=%s",
+            bool(cookies_path),
+            reason,
+        )
         with yt_dlp.YoutubeDL(fallback) as alternate:
             return alternate.extract_info(query, download=False)
 
